@@ -1,0 +1,1 @@
+Whenever we learn a new concept, we will first experiment inside labs. Once you understand it, you will implement it in the actual application.
