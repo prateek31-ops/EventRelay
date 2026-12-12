@@ -1,71 +1,65 @@
-# EventRelay — live demonstration guide
+# EventRelay demo walkthrough
 
-## Before presenting
+[Back to README](../README.md) · [Architecture](ARCHITECTURE.md)
 
-- Start Docker Desktop and launch from the repository root:
-  `docker compose -f docker-compose.yml -f compose.app.yml up -d`
-- Run `docker compose -f docker-compose.yml -f compose.app.yml ps -a`. Migration should have exited with code 0; the other services should be running.
-- Open `http://127.0.0.1:8080`, connect privately with the local API key, and confirm exactly one enabled destination: `http://127.0.0.1:4000/webhook`.
-- Keep the repository architecture diagram, GitHub Actions page and dashboard ready in separate tabs. Do not show `.env` files or credentials on a shared screen.
-- Use only synthetic data. No internet is required for the running local application once images and dependencies are available.
+The goal is to demonstrate real delivery reliability in a few simple interactions. No external webhook account or API key is necessary in demo mode.
 
-## Opening (30 seconds)
-
-“EventRelay is an asynchronous webhook delivery platform. When an application produces an event, we persist it and deliver it using background workers. If the receiving service fails, EventRelay retries automatically, keeps a history of the attempts and lets an operator replay exhausted deliveries. This version uses a controlled receiver so I can demonstrate failure scenarios reliably.”
-
-## Live sequence (about 3–5 minutes, after startup)
-
-1. **Normal delivery:** Events → New ID → `order.created` → Submit event. Deliveries → Inspect matching source ID. Show `SUCCEEDED`, HTTP 200 and one attempt.
-2. **Idempotency:** Return to Events without changing the source ID, event name or JSON. Submit again. Show the existing-event message. Return to the delivery history and verify there is no duplicate delivery. Optionally change the amount with the same ID and submit to demonstrate a conflict, then restore the payload.
-3. **Temporary failure:** Events → New ID → `test.flaky` → Submit. Inspect the new delivery. The receiver returns HTTP 503 on the first two attempts, then HTTP 200 on the third. Show the recorded errors, durations and final status. Auto-refresh is every six seconds; use Refresh if needed.
-4. **Permanent failure:** Events → New ID → `test.fail` → Submit. Inspect the delivery. Five failed HTTP 500 attempts are expected, with nominal retry intervals of 2, 4, 8 and 16 seconds plus processing overhead. Use the intervening time to explain the architecture diagram. Show `DEAD_LETTER` after exhaustion.
-5. **Replay:** In the dead-letter delivery's details, select Replay delivery. Show the additional attempt cycle and the retained history. The receiver still fails deliberately, so the expected terminal state remains `DEAD_LETTER`, with ten cumulative attempts and one replay. Do not claim that replay itself fixes the endpoint.
-6. **Proof of validation:** Show GitHub Actions and the successful integration-test job. Explain that the tests use a fresh Dockerized environment, rather than only checking mocked functions.
-
-## Optional reliability exercise — interrupt the outbox publisher
-
-This demonstrates persistence of new delivery intent across an outbox-service interruption, not every possible worker or database crash. Rehearse privately before presenting; avoid it during a timed interview unless it has passed on your machine.
+## Start the application
 
 From the repository root:
 
 ```bash
-docker compose -f docker-compose.yml -f compose.app.yml stop outbox
+node scripts/setup-env.mjs
+docker compose -f docker-compose.yml -f compose.app.yml up -d --build
+docker compose -f docker-compose.yml -f compose.app.yml ps -a
 ```
 
-In the dashboard, create a **new** `order.created` event. It should be accepted by the API and its delivery should remain pending while the publisher is stopped. If it does not, check whether you stopped the correct service and whether the destination is enabled.
+Open http://127.0.0.1:8080. Use a fresh demo workspace or sign out of an existing account first.
+
+## Walkthrough
+
+| Step | Action | What to inspect |
+| --- | --- | --- |
+| 1 | Click **Try Demo** | Isolated temporary workspace and a preconfigured enabled receiver |
+| 2 | Run **Successful delivery** | `SUCCEEDED`, one HTTP 200 attempt |
+| 3 | Run **Automatic retry** | Two failed attempts (503), then a successful attempt (200) |
+| 4 | Run **Dead-letter and replay** | Five failed attempts and eventual `DEAD_LETTER` |
+| 5 | Inspect the dead-letter delivery and click Replay | New cycle; previous attempts remain in history; permanent failure is expected again |
+| 6 | Return to Overview | Counts, delivery distribution and completion-based success rate |
+
+Auto-refresh polls the API; the delivery state may change between polls. If it is disabled, click Refresh. Failed delivery scenarios take multiple attempts because the backend uses real exponential backoff.
+
+## Show the authenticated workflow (optional)
+
+1. Sign out and register a new account. Use a password of 12–128 characters.
+2. Open Destinations and register `http://127.0.0.1:4000/webhook`.
+3. Run a success scenario and inspect the delivery.
+4. Open API Keys and create a key. Use the event-ingestion example in the [README](../README.md#example-ingest-an-order-event).
+5. Revoke the key and verify that subsequent API-key requests are rejected.
+6. Sign out and log in again. The registered workspace retains its records.
+
+Do not show real credentials, raw API keys, session cookies or private environment files in screenshots or recordings.
+
+## What to explain in an interview
+
+- **Why asynchronous?** The ingestion request is not blocked by the receiver's latency or failures.
+- **Why an outbox?** It closes the gap between database persistence and queue publication by making work discoverable from a durable database record.
+- **Why retry?** Temporary receiver failures are normal. Backoff reduces repeated pressure while giving the receiver time to recover.
+- **Why dead-letter?** Persistent failures need an explicit terminal state instead of unlimited retries.
+- **Why replay?** Operators can start another cycle without deleting the historical attempts.
+- **Why idempotency?** A client retry should not generate another event and another delivery for the same workspace-scoped event ID and content.
+- **Why workspace isolation?** Each authenticated account must access only its own events, endpoints and delivery history.
+
+Do not claim exactly-once delivery, unrestricted third-party webhook routing or production load capacity. The current receiver is intentionally controlled, and retries can produce duplicate side effects at an external receiver unless it deduplicates requests.
+
+## Troubleshooting
 
 ```bash
-docker compose -f docker-compose.yml -f compose.app.yml start outbox
+docker compose -f docker-compose.yml -f compose.app.yml ps -a
+docker compose -f docker-compose.yml -f compose.app.yml logs --tail=50 api worker receiver outbox recovery cleanup
 ```
 
-Refresh the delivery. It should become `SUCCEEDED`, showing that persisted work can be published after the service resumes. Always restart the outbox service after the exercise.
-
-## Key interview explanations
-
-| Question | Answer |
-| --- | --- |
-| Why not call the destination directly? | It couples ingestion latency and availability to the receiver. Background delivery separates acceptance from execution. |
-| Why PostgreSQL and Redis? | PostgreSQL stores durable event and delivery records; Redis/BullMQ coordinates queued work and retry schedules. |
-| Why an outbox? | Event and delivery intent are written in one database transaction. A publisher later forwards that intent to the queue. |
-| Is delivery exactly once? | No. Stable IDs reduce duplicate work, but a crash after an HTTP side effect can still cause repeated delivery. Receiver-side idempotency is needed. |
-| Why exponential backoff? | Increasing delays reduce repeated load on an unavailable receiver. |
-| What is replay? | A new attempt cycle for a dead-letter delivery, with the prior attempt records preserved. |
-| Can it deliver to any URL? | Not in this version. The worker is restricted to the bundled receiver to avoid uncontrolled outbound requests. |
-| Is it production-ready? | It is a tested single-tenant local demo. General outbound routing, public authentication, TLS, retention, load tests and broader failure testing remain future work. |
-
-## Final rehearsal checklist
-
-- [ ] Dashboard opens and connects without exposing credentials.
-- [ ] Exactly one test receiver is enabled.
-- [ ] Normal event succeeds with one attempt.
-- [ ] Identical resubmission does not create another delivery.
-- [ ] Conflicting reuse of the source ID is rejected.
-- [ ] Flaky event succeeds after three attempts.
-- [ ] Permanent failure enters dead letter after five attempts.
-- [ ] Replay retains previous attempts and adds a new cycle.
-- [ ] Outbox interruption exercise passes (optional but recommended).
-- [ ] Architecture diagram renders on GitHub.
-- [ ] CI is green for the latest commit.
-- [ ] Three actual screenshots captured: overview, flaky attempt history, dead-letter or replay details.
-
-For backup, keep screenshots and a short screen recording of a successful rehearsal. If a live component fails, disclose it and show the recorded demonstration rather than claiming the live run succeeded.
+- No delivery: verify that the destination is enabled and inspect the outbox and worker logs.
+- Authentication errors: use the dashboard at the expected local origin; check cookie settings and session expiry.
+- Demo expired or quota reached: create a fresh demo workspace after signing out, subject to rate limits.
+- Database migration failed: inspect migration logs. Do not delete existing database volumes to troubleshoot.
