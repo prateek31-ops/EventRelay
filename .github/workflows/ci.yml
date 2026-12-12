@@ -3,9 +3,14 @@ name: EventRelay CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - "feat/**"
+
   pull_request:
-    branches: [main]
+    branches:
+      - main
+
   workflow_dispatch:
 
 permissions:
@@ -14,10 +19,17 @@ permissions:
 jobs:
   integration-tests:
     name: Build and integration tests
+
     runs-on: ubuntu-latest
+
     timeout-minutes: 20
 
     steps:
+
+      # ==============================
+      # CHECKOUT AND NODE.JS
+      # ==============================
+
       - name: Checkout repository
         uses: actions/checkout@v6
 
@@ -26,27 +38,24 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: backend/package-lock.json
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      # ==============================
+      # TEMPORARY ENVIRONMENT
+      # ==============================
 
       - name: Generate temporary environment variables
         run: |
-          DB_PASSWORD=$(openssl rand -hex 16)
-          API_KEY=$(openssl rand -hex 32)
-          WEBHOOK_SECRET=$(openssl rand -hex 32)
+          node scripts/setup-env.mjs
 
-          echo "::add-mask::$DB_PASSWORD"
-          echo "::add-mask::$API_KEY"
-          echo "::add-mask::$WEBHOOK_SECRET"
+          echo "COOKIE_SECURE=false" >> backend/.env
+          echo "APP_ORIGIN=http://127.0.0.1:8080" >> backend/.env
 
-          echo "POSTGRES_PASSWORD=$DB_PASSWORD" > .env
-
-          cat > backend/.env <<EOF
-          DATABASE_URL=postgresql://eventrelay:$DB_PASSWORD@127.0.0.1:5432/eventrelay?schema=public
-          REDIS_HOST=127.0.0.1
-          REDIS_PORT=6379
-          EVENTRELAY_API_KEY=$API_KEY
-          WEBHOOK_SECRET=$WEBHOOK_SECRET
-          EOF
+      # ==============================
+      # BACKEND VALIDATION
+      # ==============================
 
       - name: Install backend dependencies
         working-directory: backend
@@ -56,50 +65,103 @@ jobs:
         working-directory: backend
         run: npx prisma generate
 
-      - name: TypeScript validation
+      - name: Backend TypeScript validation
         working-directory: backend
         run: npm run typecheck
 
+      - name: Build backend
+        working-directory: backend
+        run: npm run build
+
+      - name: Validate integration test syntax
+        working-directory: backend
+        run: node --check scripts/smoke-test.mjs
+
+      # ==============================
+      # FRONTEND VALIDATION
+      # ==============================
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+
+      # ==============================
+      # DOCKER BUILD
+      # ==============================
+
+      - name: Validate Docker configuration
+        run: |
+          docker compose \
+            -f docker-compose.yml \
+            -f compose.app.yml \
+            config --quiet
+
       - name: Build and start Docker containers
         run: |
-          docker compose -f docker-compose.yml \
-            -f compose.app.yml up -d --build
+          docker compose \
+            -f docker-compose.yml \
+            -f compose.app.yml \
+            up -d --build
+
+      # ==============================
+      # APPLICATION HEALTH
+      # ==============================
 
       - name: Wait for application health
         run: |
           for i in $(seq 1 60); do
+
             if curl -fsS http://127.0.0.1:3000/health \
               && curl -fsS http://127.0.0.1:4000/health \
               && curl -fsS http://127.0.0.1:8080/ > /dev/null; then
+
               echo "Application is ready"
               exit 0
+
             fi
+
             sleep 2
+
           done
+
+          echo "Application failed to become healthy"
           exit 1
 
-      - name: Register test destination
+      - name: Check container status
         run: |
-          source backend/.env
+          docker compose \
+            -f docker-compose.yml \
+            -f compose.app.yml \
+            ps -a
 
-          curl --fail-with-body \
-            -X POST http://127.0.0.1:3000/api/destinations \
-            -H "Content-Type: application/json" \
-            -H "x-api-key: $EVENTRELAY_API_KEY" \
-            -d '{"name":"CI Test Receiver","url":"http://127.0.0.1:4000/webhook"}'
+      # ==============================
+      # INTEGRATION TESTS
+      # ==============================
 
-      - name: Run integration tests
+      - name: Run authentication and delivery integration tests
         working-directory: backend
         run: npm run test:integration
+
+      # ==============================
+      # DEBUGGING AND CLEANUP
+      # ==============================
 
       - name: Print logs on failure
         if: failure()
         run: |
-          docker compose -f docker-compose.yml \
-            -f compose.app.yml logs --no-color
+          docker compose \
+            -f docker-compose.yml \
+            -f compose.app.yml \
+            logs --no-color
 
       - name: Cleanup containers
         if: always()
         run: |
-          docker compose -f docker-compose.yml \
-            -f compose.app.yml down -v
+          docker compose \
+            -f docker-compose.yml \
+            -f compose.app.yml \
+            down -v

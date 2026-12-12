@@ -1,10 +1,14 @@
 
+import demoRoutes from "./routes/demo.js";
+import apiKeyRoutes from "./routes/api-keys.js";
 import Fastify from "fastify";
+import cookie from "@fastify/cookie";
 import rateLimit from "@fastify/rate-limit";
 
 import { prisma } from "./db.js";
-import { isValidApiKey } from "./security.js";
+import { authenticateWorkspace } from "./workspace-auth.js";
 
+import authRoutes from "./routes/auth.js";
 import destinationRoutes from "./routes/destinations.js";
 import eventRoutes from "./routes/events.js";
 import deliveryRoutes from "./routes/deliveries.js";
@@ -13,7 +17,9 @@ const app = Fastify({
     logger: {
         redact: [
             "req.headers.authorization",
-            "req.headers.x-api-key"
+            "req.headers.x-api-key",
+            "req.headers.cookie",
+            'res.headers["set-cookie"]'
         ]
     },
     bodyLimit: 1024 * 1024,
@@ -26,6 +32,8 @@ const app = Fastify({
 
 async function start() {
     try {
+        // Cookie support
+        await app.register(cookie);
 
         // Rate limiting
         await app.register(rateLimit, {
@@ -34,21 +42,43 @@ async function start() {
             timeWindow: "1 minute"
         });
 
-        // Protect all API routes
-        app.addHook("onRequest", async (req, res) => {
+        // Initialize workspace identity
+        app.decorateRequest("workspaceId", null);
+
+        // Authenticate protected API routes
+        app.addHook("onRequest", async (req, reply) => {
             const path = req.url.split("?")[0];
 
+            // Authentication endpoints manage
+            // their own session requirements
+            const publicAuthRoute =
+                (
+                    req.method === "POST" &&
+                    (
+                        path === "/api/auth/register" ||
+                        path === "/api/auth/login" ||
+                        path === "/api/auth/logout" ||
+                        path === "/api/auth/demo"
+                    )
+                ) ||
+                (
+                    req.method === "GET" &&
+                    path === "/api/auth/me"
+                );
+
+            if (publicAuthRoute) {
+                return;
+            }
+
+            // Protect application APIs
             if (
                 path === "/api" ||
                 path.startsWith("/api/")
             ) {
-                const apiKey = req.headers["x-api-key"];
-
-                if (!isValidApiKey(apiKey)) {
-                    return res.code(401).send({
-                        message: "Unauthorized"
-                    });
-                }
+                return authenticateWorkspace(
+                    req,
+                    reply
+                );
             }
         });
 
@@ -60,7 +90,7 @@ async function start() {
         });
 
         // Public health check
-        app.get("/health", async (req, res) => {
+        app.get("/health", async (req, reply) => {
             try {
                 await prisma.$queryRaw`SELECT 1`;
 
@@ -70,10 +100,11 @@ async function start() {
                     timestamp: new Date().toISOString()
                 };
             }
+
             catch (error) {
                 req.log.error(error);
 
-                return res.code(503).send({
+                return reply.code(503).send({
                     status: "unhealthy",
                     service: "EventRelay"
                 });
@@ -81,24 +112,33 @@ async function start() {
         });
 
         // Register application routes
-        app.register(destinationRoutes);
-        app.register(eventRoutes);
-        app.register(deliveryRoutes);
+        await app.register(authRoutes);
+        await app.register(destinationRoutes);
+        await app.register(eventRoutes);
+        await app.register(deliveryRoutes);
+        await app.register(apiKeyRoutes);
+        await app.register(demoRoutes);
 
+        // Database cleanup
         app.addHook("onClose", async () => {
             await prisma.$disconnect();
         });
 
+        // Verify database connectivity
         await prisma.$connect();
         await prisma.$queryRaw`SELECT 1`;
 
-        app.log.info("PostgreSQL connected successfully");
+        app.log.info(
+            "PostgreSQL connected successfully"
+        );
 
+        // Start HTTP server
         await app.listen({
             port: 3000,
             host: process.env.APP_HOST || "127.0.0.1"
         });
     }
+
     catch (error) {
         app.log.error(error);
         await prisma.$disconnect();
@@ -116,6 +156,7 @@ async function shutdown() {
     try {
         await app.close();
     }
+
     catch (error) {
         app.log.error(error);
         process.exitCode = 1;

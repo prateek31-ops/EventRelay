@@ -1,6 +1,8 @@
 
 import type { FastifyPluginAsync } from "fastify";
 import { prisma } from "../db.js";
+import { getWorkspaceId } from "../workspace-auth.js";
+import { getWorkspaceLimits } from "../limits.js";
 
 const statuses = [
     "PENDING",
@@ -20,9 +22,24 @@ interface DeliveryQuery {
     status?: DeliveryStatus;
 }
 
+// Restrict delivery access to the authenticated workspace
+function workspaceFilter(workspaceId: string) {
+    return {
+        event: {
+            workspaceId
+        },
+        destination: {
+            workspaceId
+        }
+    };
+}
+
 const deliveryRoutes: FastifyPluginAsync = async (app) => {
 
-    // List recent deliveries
+    // ==============================
+    // LIST WORKSPACE DELIVERIES
+    // ==============================
+
     app.get<{ Querystring: DeliveryQuery }>(
         "/api/deliveries",
         {
@@ -38,20 +55,30 @@ const deliveryRoutes: FastifyPluginAsync = async (app) => {
                 }
             }
         },
+
         async (req, res) => {
+            const workspaceId = getWorkspaceId(req);
+
             try {
                 const deliveries =
                     await prisma.delivery.findMany({
                         where: {
-                            status: req.query.status
+                            ...workspaceFilter(workspaceId),
+
+                            ...(req.query.status
+                                ? { status: req.query.status }
+                                : {})
                         },
+
                         include: {
                             event: true,
                             destination: true
                         },
+
                         orderBy: {
                             createdAt: "desc"
                         },
+
                         take: 100
                     });
 
@@ -60,6 +87,7 @@ const deliveryRoutes: FastifyPluginAsync = async (app) => {
                     deliveries
                 };
             }
+
             catch (error) {
                 req.log.error(error);
 
@@ -70,19 +98,28 @@ const deliveryRoutes: FastifyPluginAsync = async (app) => {
         }
     );
 
-    // Get delivery details and attempt history
+    // ==============================
+    // DELIVERY DETAILS AND HISTORY
+    // ==============================
+
     app.get<{ Params: DeliveryParams }>(
         "/api/deliveries/:id",
+
         async (req, res) => {
+            const workspaceId = getWorkspaceId(req);
+
             try {
                 const delivery =
-                    await prisma.delivery.findUnique({
+                    await prisma.delivery.findFirst({
                         where: {
-                            id: req.params.id
+                            id: req.params.id,
+                            ...workspaceFilter(workspaceId)
                         },
+
                         include: {
                             event: true,
                             destination: true,
+
                             attempts: {
                                 orderBy: {
                                     attemptNumber: "asc"
@@ -99,6 +136,7 @@ const deliveryRoutes: FastifyPluginAsync = async (app) => {
 
                 return delivery;
             }
+
             catch (error) {
                 req.log.error(error);
 
@@ -109,53 +147,98 @@ const deliveryRoutes: FastifyPluginAsync = async (app) => {
         }
     );
 
-    // Replay a dead-letter delivery
+    // ==============================
+    // REPLAY DEAD-LETTER DELIVERY
+    // ==============================
+
     app.post<{ Params: DeliveryParams }>(
         "/api/deliveries/:id/replay",
+
         async (req, res) => {
+            const workspaceId = getWorkspaceId(req);
             const deliveryId = req.params.id;
 
             try {
                 const result = await prisma.$transaction(
                     async (tx) => {
-                        const delivery =
-                            await tx.delivery.findUnique({
+
+                        const workspace =
+                            await tx.workspace.findUniqueOrThrow({
                                 where: {
-                                    id: deliveryId
+                                    id: workspaceId
+                                }
+                            });
+
+                        const limits = getWorkspaceLimits(
+                            workspace.isDemo
+                        );
+
+                        const delivery =
+                            await tx.delivery.findFirst({
+                                where: {
+                                    id: deliveryId,
+                                    ...workspaceFilter(workspaceId)
                                 },
+
                                 include: {
                                     destination: true
                                 }
                             });
 
                         if (!delivery) {
-                            return { result: "NOT_FOUND" } as const;
+                            return {
+                                result: "NOT_FOUND"
+                            } as const;
                         }
 
                         if (delivery.status !== "DEAD_LETTER") {
-                            return { result: "INVALID_STATUS" } as const;
+                            return {
+                                result: "INVALID_STATUS"
+                            } as const;
                         }
 
                         if (!delivery.destination.enabled) {
-                            return { result: "DISABLED" } as const;
+                            return {
+                                result: "DISABLED"
+                            } as const;
                         }
 
-                        // Conditional update prevents
-                        // simultaneous duplicate replays
+                        // Enforce replay limit
+                        if (
+                            delivery.replayCount >=
+                            limits.MAX_REPLAYS
+                        ) {
+                            return {
+                                result: "LIMIT_REACHED",
+                                maxReplays: limits.MAX_REPLAYS
+                            } as const;
+                        }
+
+                        // Prevent simultaneous duplicate replays
                         const updated =
                             await tx.delivery.updateMany({
                                 where: {
                                     id: deliveryId,
+                                    ...workspaceFilter(workspaceId),
+
                                     status: "DEAD_LETTER",
-                                    replayCount: delivery.replayCount
+
+                                    replayCount: {
+                                        equals: delivery.replayCount,
+                                        lt: limits.MAX_REPLAYS
+                                    }
                                 },
+
                                 data: {
                                     status: "PENDING",
+
                                     replayCount: {
                                         increment: 1
                                     },
+
                                     cycleStartAttempt:
                                         delivery.attemptCount,
+
                                     nextAttemptAt: null,
                                     deliveredAt: null,
                                     lastError: null
@@ -163,21 +246,29 @@ const deliveryRoutes: FastifyPluginAsync = async (app) => {
                             });
 
                         if (updated.count !== 1) {
-                            return { result: "INVALID_STATUS" } as const;
+                            return {
+                                result: "INVALID_STATUS"
+                            } as const;
                         }
 
-                        // Replace the previous outbox record
+                        // Remove the previous outbox record
                         await tx.outbox.deleteMany({
-                            where: { deliveryId }
+                            where: {
+                                deliveryId
+                            }
                         });
 
+                        // Schedule the new delivery cycle
                         await tx.outbox.create({
-                            data: { deliveryId }
+                            data: {
+                                deliveryId
+                            }
                         });
 
                         return {
                             result: "ACCEPTED",
                             deliveryId,
+
                             replayCount:
                                 delivery.replayCount + 1
                         } as const;
@@ -203,12 +294,20 @@ const deliveryRoutes: FastifyPluginAsync = async (app) => {
                     });
                 }
 
+                if (result.result === "LIMIT_REACHED") {
+                    return res.code(429).send({
+                        message:
+                            `Replay limit reached (${result.maxReplays} replays per delivery).`
+                    });
+                }
+
                 return res.code(202).send({
                     message: "Delivery replay scheduled",
                     deliveryId: result.deliveryId,
                     replayCount: result.replayCount
                 });
             }
+
             catch (error) {
                 req.log.error(error);
 
@@ -219,8 +318,14 @@ const deliveryRoutes: FastifyPluginAsync = async (app) => {
         }
     );
 
-    // Dashboard statistics
+    // ==============================
+    // WORKSPACE DASHBOARD STATISTICS
+    // ==============================
+
     app.get("/api/stats", async (req, res) => {
+        const workspaceId = getWorkspaceId(req);
+        const deliveryFilter = workspaceFilter(workspaceId);
+
         try {
             const [
                 totalEvents,
@@ -229,15 +334,39 @@ const deliveryRoutes: FastifyPluginAsync = async (app) => {
                 totalAttempts,
                 grouped
             ] = await prisma.$transaction([
-                prisma.event.count(),
-                prisma.destination.count(),
-                prisma.destination.count({
-                    where: { enabled: true }
+
+                prisma.event.count({
+                    where: {
+                        workspaceId
+                    }
                 }),
-                prisma.deliveryAttempt.count(),
+
+                prisma.destination.count({
+                    where: {
+                        workspaceId
+                    }
+                }),
+
+                prisma.destination.count({
+                    where: {
+                        workspaceId,
+                        enabled: true
+                    }
+                }),
+
+                prisma.deliveryAttempt.count({
+                    where: {
+                        delivery: deliveryFilter
+                    }
+                }),
+
                 prisma.delivery.groupBy({
                     by: ["status"],
-                    _count: { _all: true }
+                    where: deliveryFilter,
+
+                    _count: {
+                        _all: true
+                    }
                 })
             ]);
 
@@ -283,6 +412,7 @@ const deliveryRoutes: FastifyPluginAsync = async (app) => {
                 deliveries
             };
         }
+
         catch (error) {
             req.log.error(error);
 
