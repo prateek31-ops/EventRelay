@@ -101,6 +101,13 @@ services:
       redis:
         condition: service_healthy
 
+  cleanup:
+    <<: *backend
+    command: ["node", "dist/cleanup.js"]
+    depends_on:
+      api:
+        condition: service_healthy
+
   frontend:
     build:
       context: ./frontend

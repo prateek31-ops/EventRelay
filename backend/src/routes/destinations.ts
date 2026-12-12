@@ -7,6 +7,10 @@ import type {
 
 import { prisma } from "../db.js";
 import { Prisma } from "../generated/prisma/client.js";
+import { getWorkspaceId } from "../workspace-auth.js";
+
+const ALLOWED_DESTINATION =
+    "http://127.0.0.1:4000/webhook";
 
 interface CreateDestinationBody {
     name: string;
@@ -39,7 +43,10 @@ async function requireJson(
 
 const destinationRoutes: FastifyPluginAsync = async (app) => {
 
-    // Register a destination
+    // ==============================
+    // CREATE DESTINATION
+    // ==============================
+
     app.post<{ Body: CreateDestinationBody }>(
         "/api/destinations",
         {
@@ -65,28 +72,18 @@ const destinationRoutes: FastifyPluginAsync = async (app) => {
                 }
             }
         },
+
         async (req, res) => {
+            const workspaceId = getWorkspaceId(req);
             const { name, url } = req.body;
 
-            let parsedUrl: URL;
-
-            try {
-                parsedUrl = new URL(url);
-            }
-            catch {
+            // Restrict outbound delivery to
+            // the controlled demonstration receiver
+            if (url.trim() !== ALLOWED_DESTINATION) {
                 return res.code(400).send({
-                    message: "Invalid destination URL"
-                });
-            }
-
-            if (
-                !["http:", "https:"].includes(parsedUrl.protocol) ||
-                parsedUrl.username ||
-                parsedUrl.password ||
-                parsedUrl.hash
-            ) {
-                return res.code(400).send({
-                    message: "Invalid webhook endpoint"
+                    message:
+                        "Only the demonstration receiver is currently supported",
+                    allowedUrl: ALLOWED_DESTINATION
                 });
             }
 
@@ -94,23 +91,28 @@ const destinationRoutes: FastifyPluginAsync = async (app) => {
                 const destination =
                     await prisma.destination.create({
                         data: {
+                            workspaceId,
                             name: name.trim(),
-                            url: parsedUrl.href
+                            url: ALLOWED_DESTINATION
                         }
                     });
 
                 return res.code(201).send({
-                    message: "Destination created successfully",
+                    message:
+                        "Destination created successfully",
                     destination
                 });
             }
+
             catch (error) {
                 if (
-                    error instanceof Prisma.PrismaClientKnownRequestError &&
+                    error instanceof
+                    Prisma.PrismaClientKnownRequestError &&
                     error.code === "P2002"
                 ) {
                     return res.code(409).send({
-                        message: "Destination already exists"
+                        message:
+                            "Destination already exists in this workspace"
                     });
                 }
 
@@ -123,11 +125,19 @@ const destinationRoutes: FastifyPluginAsync = async (app) => {
         }
     );
 
-    // Get registered destinations
+    // ==============================
+    // LIST WORKSPACE DESTINATIONS
+    // ==============================
+
     app.get("/api/destinations", async (req, res) => {
+        const workspaceId = getWorkspaceId(req);
+
         try {
             const destinations =
                 await prisma.destination.findMany({
+                    where: {
+                        workspaceId
+                    },
                     orderBy: {
                         createdAt: "desc"
                     },
@@ -139,6 +149,7 @@ const destinationRoutes: FastifyPluginAsync = async (app) => {
                 destinations
             };
         }
+
         catch (error) {
             req.log.error(error);
 
@@ -148,15 +159,22 @@ const destinationRoutes: FastifyPluginAsync = async (app) => {
         }
     });
 
-    // Get a particular destination
+    // ==============================
+    // GET DESTINATION DETAILS
+    // ==============================
+
     app.get<{ Params: DestinationParams }>(
         "/api/destinations/:id",
+
         async (req, res) => {
+            const workspaceId = getWorkspaceId(req);
+
             try {
                 const destination =
                     await prisma.destination.findUnique({
                         where: {
-                            id: req.params.id
+                            id: req.params.id,
+                            workspaceId
                         }
                     });
 
@@ -168,6 +186,7 @@ const destinationRoutes: FastifyPluginAsync = async (app) => {
 
                 return destination;
             }
+
             catch (error) {
                 req.log.error(error);
 
@@ -178,7 +197,10 @@ const destinationRoutes: FastifyPluginAsync = async (app) => {
         }
     );
 
-    // Enable or disable a destination
+    // ==============================
+    // ENABLE OR DISABLE DESTINATION
+    // ==============================
+
     app.patch<{
         Params: DestinationParams;
         Body: UpdateDestinationBody;
@@ -199,12 +221,16 @@ const destinationRoutes: FastifyPluginAsync = async (app) => {
                 }
             }
         },
+
         async (req, res) => {
+            const workspaceId = getWorkspaceId(req);
+
             try {
                 const destination =
                     await prisma.destination.update({
                         where: {
-                            id: req.params.id
+                            id: req.params.id,
+                            workspaceId
                         },
                         data: {
                             enabled: req.body.enabled
@@ -212,13 +238,16 @@ const destinationRoutes: FastifyPluginAsync = async (app) => {
                     });
 
                 return {
-                    message: "Destination updated successfully",
+                    message:
+                        "Destination updated successfully",
                     destination
                 };
             }
+
             catch (error) {
                 if (
-                    error instanceof Prisma.PrismaClientKnownRequestError &&
+                    error instanceof
+                    Prisma.PrismaClientKnownRequestError &&
                     error.code === "P2025"
                 ) {
                     return res.code(404).send({

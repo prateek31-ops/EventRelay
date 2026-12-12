@@ -16,24 +16,34 @@ enum DeliveryStatus {
 }
 
 model Event {
-  id            String     @id @default(uuid())
-  sourceEventId String     @unique
+  id            String   @id @default(uuid())
+  workspaceId   String
+  sourceEventId String
   event         String
   data          Json
-  createdAt     DateTime   @default(now())
-  deliveries    Delivery[]
+  createdAt     DateTime @default(now())
 
+  workspace  Workspace  @relation(fields: [workspaceId], references: [id])
+  deliveries Delivery[]
+
+  @@unique([workspaceId, sourceEventId])
   @@index([createdAt])
+  @@index([workspaceId, createdAt])
 }
 
 model Destination {
-  id         String     @id @default(uuid())
-  name       String
-  url        String     @unique
-  enabled    Boolean    @default(true)
-  createdAt  DateTime   @default(now())
-  updatedAt  DateTime   @updatedAt
+  id          String   @id @default(uuid())
+  workspaceId String
+  name        String
+  url         String
+  enabled     Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  workspace  Workspace  @relation(fields: [workspaceId], references: [id])
   deliveries Delivery[]
+
+  @@unique([workspaceId, url])
 }
 
 model Delivery {
@@ -86,4 +96,58 @@ model Outbox {
   delivery Delivery @relation(fields: [deliveryId], references: [id])
 
   @@index([publishedAt, availableAt])
+}
+
+model User {
+  id           String   @id @default(uuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  workspaceId  String   @unique
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id])
+}
+
+model Workspace {
+  id        String    @id @default(uuid())
+  name      String
+  isDemo    Boolean   @default(false)
+  expiresAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user         User?
+  sessions     Session[]
+  apiKeys      ApiKey[]
+  events       Event[]
+  destinations Destination[]
+}
+
+model Session {
+  id          String   @id @default(uuid())
+  workspaceId String
+  tokenHash   String   @unique
+  expiresAt   DateTime
+  createdAt   DateTime @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId])
+  @@index([expiresAt])
+}
+
+model ApiKey {
+  id          String    @id @default(uuid())
+  workspaceId String
+  name        String
+  keyHash     String    @unique
+  prefix      String
+  createdAt   DateTime  @default(now())
+  lastUsedAt  DateTime?
+  revokedAt   DateTime?
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId])
 }
