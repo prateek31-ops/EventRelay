@@ -1,0 +1,89 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum DeliveryStatus {
+  PENDING
+  PROCESSING
+  RETRYING
+  SUCCEEDED
+  DEAD_LETTER
+}
+
+model Event {
+  id            String     @id @default(uuid())
+  sourceEventId String     @unique
+  event         String
+  data          Json
+  createdAt     DateTime   @default(now())
+  deliveries    Delivery[]
+
+  @@index([createdAt])
+}
+
+model Destination {
+  id         String     @id @default(uuid())
+  name       String
+  url        String     @unique
+  enabled    Boolean    @default(true)
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+  deliveries Delivery[]
+}
+
+model Delivery {
+  id                String         @id @default(uuid())
+  eventId           String
+  destinationId     String
+  status            DeliveryStatus @default(PENDING)
+  attemptCount      Int            @default(0)
+  maxAttempts       Int            @default(5)
+  replayCount       Int            @default(0)
+  cycleStartAttempt Int            @default(0)
+  nextAttemptAt     DateTime?
+  deliveredAt       DateTime?
+  lastError         String?
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  event       Event             @relation(fields: [eventId], references: [id])
+  destination Destination       @relation(fields: [destinationId], references: [id])
+  attempts    DeliveryAttempt[]
+  outbox      Outbox?
+
+  @@unique([eventId, destinationId])
+  @@index([status, nextAttemptAt])
+  @@index([destinationId])
+}
+
+model DeliveryAttempt {
+  id            String   @id @default(uuid())
+  deliveryId    String
+  attemptNumber Int
+  success       Boolean
+  statusCode    Int?
+  error         String?
+  durationMs    Int
+  createdAt     DateTime @default(now())
+
+  delivery Delivery @relation(fields: [deliveryId], references: [id])
+
+  @@unique([deliveryId, attemptNumber])
+}
+
+model Outbox {
+  id          String    @id @default(uuid())
+  deliveryId  String    @unique
+  availableAt DateTime  @default(now())
+  publishedAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  delivery Delivery @relation(fields: [deliveryId], references: [id])
+
+  @@index([publishedAt, availableAt])
+}

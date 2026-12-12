@@ -1,0 +1,40 @@
+{
+  "name": "backend",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "typecheck": "tsc --noEmit",
+    "outbox": "tsx src/outbox.ts",
+    "worker": "tsx src/worker.ts",
+    "receiver": "tsx src/test-receiver.ts",
+    "test:integration": "node scripts/smoke-test.mjs",
+    "recovery": "tsx src/recovery.ts",
+    "dev:all": "concurrently --kill-others -n API,OUTBOX,RECEIVER,WORKER,RECOVERY,UI \"npm run dev\" \"npm run outbox\" \"npm run receiver\" \"npm run worker\" \"npm run recovery\" \"npm --prefix ../frontend run dev\""
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@fastify/rate-limit": "^10.3.0",
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
+    "bullmq": "^5.81.6",
+    "dotenv": "^18.0.10",
+    "fastify": "^5.12.8",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "concurrently": "^9.2.5",
+    "prisma": "^7.10.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

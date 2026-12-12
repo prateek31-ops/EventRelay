@@ -1,0 +1,6 @@
+# EventRelay dashboard
+Extract the frontend folder alongside backend in the existing EventRelay repository. No backend modifications or migrations required. Node.js 22.12+ (or 20.19+) required by Vite 7.
+
+Start Docker, API, outbox, receiver, and worker as in previous milestones. In a new terminal: `cd frontend`, `npm install`, `npm run typecheck`, `npm run build`, `npm run dev`. Open http://127.0.0.1:5173. Paste EVENTRELAY_API_KEY (not WEBHOOK_SECRET) from backend/.env. The key is held in React memory, never bundled or saved. Vite proxies /api and /health to 127.0.0.1:3000. This development configuration is not a production deployment.
+
+Overview shows real API statistics. Events permits JSON submission; reuse the source ID to test idempotency or choose New ID for a new event. Destinations supports registration and enabled toggle. Deliveries supports status filtering, inspection and replay of dead-letter deliveries. Backend list APIs cap results at 100. Auto-refresh every six seconds; disable it if desired. No external outbound destinations are supported by the current worker. Do not expose this local dashboard or backend to the internet without production authentication and safe outbound delivery.

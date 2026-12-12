@@ -1,0 +1,105 @@
+
+name: EventRelay CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration-tests:
+    name: Build and integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Generate temporary environment variables
+        run: |
+          DB_PASSWORD=$(openssl rand -hex 16)
+          API_KEY=$(openssl rand -hex 32)
+          WEBHOOK_SECRET=$(openssl rand -hex 32)
+
+          echo "::add-mask::$DB_PASSWORD"
+          echo "::add-mask::$API_KEY"
+          echo "::add-mask::$WEBHOOK_SECRET"
+
+          echo "POSTGRES_PASSWORD=$DB_PASSWORD" > .env
+
+          cat > backend/.env <<EOF
+          DATABASE_URL=postgresql://eventrelay:$DB_PASSWORD@127.0.0.1:5432/eventrelay?schema=public
+          REDIS_HOST=127.0.0.1
+          REDIS_PORT=6379
+          EVENTRELAY_API_KEY=$API_KEY
+          WEBHOOK_SECRET=$WEBHOOK_SECRET
+          EOF
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Generate Prisma Client
+        working-directory: backend
+        run: npx prisma generate
+
+      - name: TypeScript validation
+        working-directory: backend
+        run: npm run typecheck
+
+      - name: Build and start Docker containers
+        run: |
+          docker compose -f docker-compose.yml \
+            -f compose.app.yml up -d --build
+
+      - name: Wait for application health
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/health \
+              && curl -fsS http://127.0.0.1:4000/health \
+              && curl -fsS http://127.0.0.1:8080/ > /dev/null; then
+              echo "Application is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+
+      - name: Register test destination
+        run: |
+          source backend/.env
+
+          curl --fail-with-body \
+            -X POST http://127.0.0.1:3000/api/destinations \
+            -H "Content-Type: application/json" \
+            -H "x-api-key: $EVENTRELAY_API_KEY" \
+            -d '{"name":"CI Test Receiver","url":"http://127.0.0.1:4000/webhook"}'
+
+      - name: Run integration tests
+        working-directory: backend
+        run: npm run test:integration
+
+      - name: Print logs on failure
+        if: failure()
+        run: |
+          docker compose -f docker-compose.yml \
+            -f compose.app.yml logs --no-color
+
+      - name: Cleanup containers
+        if: always()
+        run: |
+          docker compose -f docker-compose.yml \
+            -f compose.app.yml down -v
